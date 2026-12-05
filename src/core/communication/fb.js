@@ -6,21 +6,12 @@ const listen = require(path.join(__dirname, "listen.js"))
 var log = require(path.join(__dirname, "..", "util", "log.js"));
 
 const ROOT = path.join(__dirname, "..", "..", "..");
-const DEFAULT_FBSTATE_AUTOSAVE_MINUTES = 30;
 
 function resolveFbStatePath(opts) {
     if (opts && typeof opts.fbStatePath === "string" && opts.fbStatePath.trim() !== "") {
         return opts.fbStatePath;
     }
     return path.join(ROOT, "config", "fbstate.json");
-}
-
-function resolveFbStateAutoSaveMinutes(opts) {
-    var minutes = Number(opts && opts.fbStateAutoSaveMinutes);
-    if (!Number.isFinite(minutes) || minutes <= 0) {
-        minutes = DEFAULT_FBSTATE_AUTOSAVE_MINUTES;
-    }
-    return minutes;
 }
 
 function writeFbState(api, fbStatePath) {
@@ -37,37 +28,29 @@ function writeFbState(api, fbStatePath) {
     fs.writeFileSync(fbStatePath, JSON.stringify(appState, null, "\t"), { mode: 0o666 });
 }
 
-function startFbStateAutoSave(api, opts) {
+function saveFbStateAtLogin(api, opts) {
     var fbStatePath = resolveFbStatePath(opts);
-    var intervalMinutes = resolveFbStateAutoSaveMinutes(opts);
-    var intervalMs = Math.max(1000, Math.floor(intervalMinutes * 60 * 1000));
-
-    if (global.fbStateAutoSaveTimer) {
-        clearInterval(global.fbStateAutoSaveTimer);
-        global.fbStateAutoSaveTimer = null;
-    }
 
     try {
         writeFbState(api, fbStatePath);
         log.log("Facebook", "Saved fbstate at login: " + fbStatePath);
     } catch (saveErr) {
-        log.warn("Facebook", "Initial fbstate save failed: " + (saveErr && saveErr.message ? saveErr.message : saveErr));
+        log.warn("Facebook", "Saving fbstate at login failed: " + (saveErr && saveErr.message ? saveErr.message : saveErr));
     }
+}
 
-    global.fbStateAutoSaveTimer = setInterval(function () {
+function watchFbStateChanges(api, opts) {
+    if (!api || typeof api.onAppStateChange !== "function") return;
+    var fbStatePath = resolveFbStatePath(opts);
+    api.onAppStateChange(function () {
         try {
             writeFbState(api, fbStatePath);
-            log.log("Facebook", "Auto-updated fbstate: " + fbStatePath);
+            log.log("Facebook", "Saved rotated fbstate: " + fbStatePath);
         } catch (saveErr) {
-            log.warn("Facebook", "Auto-update fbstate failed: " + (saveErr && saveErr.message ? saveErr.message : saveErr));
+            log.warn("Facebook", "Saving rotated fbstate failed: " + (saveErr && saveErr.message ? saveErr.message : saveErr));
         }
-    }, intervalMs);
-
-    if (typeof global.fbStateAutoSaveTimer.unref === "function") {
-        global.fbStateAutoSaveTimer.unref();
-    }
-
-    log.log("Facebook", "Auto-update fbstate every " + intervalMinutes + " minutes.");
+    });
+    log.log("Facebook", "Watching fbstate for cookie rotations");
 }
 
 function isE2EEThread(threadID) {
@@ -107,6 +90,14 @@ function createE2EEContext(api, e2eeClient) {
 function wrapApiForE2EE(api, e2eeClient) {
     const originalSendMessage = api.sendMessage;
     api.sendMessage = function (msg, threadID, callback, replyMessageID) {
+        // The command dispatcher passes the reply target in the callback
+        // slot: sendMessage(msg, threadID, messageID). FCA treats a
+        // non-function third argument as the reply message ID; mirror
+        // that here so E2EE sends quote the same way.
+        if (replyMessageID === undefined && typeof callback === "string") {
+            replyMessageID = callback;
+            callback = undefined;
+        }
         const hasAttachment = msg && typeof msg === "object" && msg.attachment;
         if (e2eeClient && isE2EEThread(threadID) && !hasAttachment) {
             const input = { threadId: String(threadID) };
@@ -178,7 +169,8 @@ module.exports = async (appState, loginOptions, botOptions) => {
         }
 
         log.log("Manager","Login successfuly!");
-        startFbStateAutoSave(api, botOpts);
+        saveFbStateAtLogin(api, botOpts);
+        watchFbStateChanges(api, botOpts);
 
         global.e2ee = createE2EEContext(api, null);
 
@@ -215,6 +207,25 @@ module.exports = async (appState, loginOptions, botOptions) => {
                 try {
                     const e2eeClient = new FBClient({
                         appState: appState,
+                        loginFca: (appState) => new Promise((resolve, reject) => {
+                            login({ appState }, {}, (err, api) => {
+                                if (err) return reject(err);
+                                // fbE2EE only needs this api for sending and
+                                // account data; E2EE traffic runs over the WA
+                                // socket, not MQTT. Its MQTT listener would
+                                // open a second iris sync queue for the same
+                                // account and starve the bot's own listener
+                                // (the loser goes deaf after IRIS_CURSOR_LIMIT),
+                                // so the listener is stubbed out here.
+                                api.listenMqtt = (cb) => {
+                                    const { EventEmitter } = require("events");
+                                    const em = new EventEmitter();
+                                    em.stopListening = (done) => { if (typeof done === "function") done(); };
+                                    return em;
+                                };
+                                resolve(api);
+                            });
+                        }),
                         sessionStorePath: e2eeOptions.sessionStorePath
                     });
 
